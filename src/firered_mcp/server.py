@@ -17,6 +17,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
+from .arena import DuelArena
 from .emulator import KEYS, Emulator, diff_snapshots
 
 mcp = FastMCP("firered")
@@ -24,6 +25,7 @@ mcp = FastMCP("firered")
 _lock = threading.Lock()
 _game: Emulator | None = None
 _last_signature: tuple | None = None
+_arena: DuelArena | None = None
 
 
 def _get_game() -> Emulator:
@@ -242,6 +244,49 @@ def reset() -> dict:
         _get_game().reset()
         state, _ = _snapshot()
     return _compact(state)
+
+
+@mcp.tool()
+def duel_start(team_a: list[dict], team_b: list[dict], template_state: str = "duel-template") -> dict:
+    """Start a mediated AI-vs-AI lead duel (1 mon per side) in the emulator.
+
+    team_a/team_b: [{"species": "Charmander", "level": 10,
+                      "moves": ["Scratch", "Ember"], "nature": "Adamant"}]
+    (species/moves by name or id; nature optional). Requires a battle
+    template savestate `<template_state>` in runtime/states (captured at
+    a battle intro — see README). Returns seat A's fog-of-war state.
+    Seats are honor-system: duel_act(seat=...) trusts the caller."""
+    global _arena
+    with _lock:
+        _arena = DuelArena(_get_game(), template_state)
+        return _arena.setup(team_a, team_b)
+
+
+@mcp.tool()
+def duel_state(seat: str) -> dict:
+    """Fog-of-war battle state for one seat ('A' or 'B'): own active mon
+    (moves with PP, server-computed effectiveness vs foe, stat stages),
+    foe active (species/level/HP/types only), seen species, transcript."""
+    with _lock:
+        if _arena is None:
+            raise ValueError("no duel running; call duel_start first")
+        return _arena.state_for(seat)
+
+
+@mcp.tool()
+def duel_act(seat: str, action: dict) -> dict:
+    """Submit one seat's action: {"type": "move", "index": 0} (index into
+    your move list) or {"type": "forfeit"}. When both seats have acted,
+    the turn resolves (transcript returned); otherwise returns
+    waiting_for the other seat."""
+    with _lock:
+        if _arena is None:
+            raise ValueError("no duel running; call duel_start first")
+        ack = _arena.submit(seat, action)
+        if ack.get("waiting_for"):
+            return ack
+        result = _arena.resolve_turn()
+        return {**result, "state": _arena.state_for(seat)}
 
 
 @mcp.tool()

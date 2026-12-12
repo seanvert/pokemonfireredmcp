@@ -9,7 +9,7 @@ why its RAM looks plaintext — vanilla FireRed does not.)
 """
 import struct
 
-from .data import CHARMAP, ITEM_NAMES, MOVE_NAMES, SPECIES
+from .data import CHARMAP, ITEM_NAMES, MOVE_INFO, MOVE_NAMES, SPECIES, SPECIES_STATS
 
 # Substructure order by personality % 24. G=growth, A=attacks, E=EVs/condition, M=misc.
 SUBSTRUCT_ORDERS = [
@@ -99,8 +99,192 @@ def decode_battle_mon(data: bytes) -> dict:
         "max_hp": struct.unpack_from("<H", data, 0x2C)[0],
         "moves": moves,
         "held_item_id": struct.unpack_from("<H", data, 0x2E)[0] or None,
+        "stat_stages": {
+            name: data[0x18 + i] - 6
+            for i, name in enumerate(("atk", "def", "spe", "spa", "spd", "acc", "eva"))
+        },
         "status1": struct.unpack_from("<I", data, 0x4C)[0],
     }
+
+
+def species_by_name(name: str | int) -> int:
+    """Species by display name ('Charmander'), national dex #, or internal id."""
+    if isinstance(name, int):
+        # Assume internal id when it can't be a national dex ambiguity-free
+        # lookup: values 1..386 exist in both spaces for Gen I, but arena
+        # specs should pass names or internal ids; document at call sites.
+        return name
+    key = name.strip().lower()
+    for sid, sp in SPECIES.items():
+        if sp["name"].lower() == key:
+            return sid
+    raise ValueError(f"unknown species {name!r}")
+
+
+def move_by_name(name: str | int) -> int:
+    if isinstance(name, int):
+        return name
+    key = name.strip().upper()
+    for mid, mname in MOVE_NAMES.items():
+        if mname.upper() == key:
+            return mid
+    raise ValueError(f"unknown move {name!r}")
+
+
+def effectiveness(move_id: int, defender_species: int) -> float:
+    """Type effectiveness multiplier of a move against a species (Gen III chart)."""
+    from .data import SPECIES_STATS, TYPE_CHART
+    atk_type = MOVE_INFO.get(move_id, {}).get("type", 0)
+    mul = 1.0
+    for dt in SPECIES_STATS[defender_species]["types"]:
+        mul *= TYPE_CHART.get((atk_type, dt), 10) / 10
+    return mul
+
+
+# --- encoding (inverse of the decoders above) --------------------------------
+
+_REVERSE_CHARMAP: dict[str, int] = {}
+for _code in sorted(CHARMAP):
+    _REVERSE_CHARMAP.setdefault(CHARMAP[_code], _code)
+
+
+def encode_string(text: str, length: int) -> bytes:
+    """Encode text into a fixed-width Gen III string field (0xFF-padded)."""
+    out = bytearray()
+    for ch in text[:length]:
+        out.append(_REVERSE_CHARMAP.get(ch, _REVERSE_CHARMAP.get(ch.upper(), 0xFF)))
+    out.extend([0xFF] * (length - len(out)))
+    return bytes(out[:length])
+
+
+def exp_for_level(growth: str, level: int) -> int:
+    """Cumulative EXP needed to reach `level` (Gen III formulas).
+    ERRATIC/FLUCTUATING are approximated with MEDIUM_FAST (unused in duels)."""
+    L = level
+    if growth == "FAST":
+        return int(4 * L ** 3 / 5)
+    if growth == "SLOW":
+        return int(5 * L ** 3 / 4)
+    if growth == "MEDIUM_SLOW":
+        return int(6 / 5 * L ** 3 - 15 * L ** 2 + 100 * L - 140)
+    return L ** 3  # MEDIUM_FAST (+ approximations)
+
+
+_NATURE_EFFECTS = [
+    None, ("atk", "def"), ("atk", "spe"), ("atk", "spa"), ("atk", "spd"),
+    ("def", "atk"), None, ("def", "spe"), ("def", "spa"), ("def", "spd"),
+    ("spe", "atk"), ("spe", "def"), None, ("spe", "spa"), ("spe", "spd"),
+    ("spa", "atk"), ("spa", "def"), ("spa", "spe"), None, ("spa", "spd"),
+    ("spd", "atk"), ("spd", "def"), ("spd", "spe"), ("spd", "spa"), None,
+]
+
+
+def compute_stats(species_id: int, level: int, iv: int = 31, nature_idx: int = 0) -> dict:
+    if species_id not in SPECIES_STATS:
+        raise ValueError(f"species {species_id} has no stats table entry "
+                         "(252-276 are OLD_UNOWN_* dummies, not battlable)")
+    base = SPECIES_STATS[species_id]["base"]  # hp atk def spe spa spd
+    keys = ["hp", "atk", "def", "spe", "spa", "spd"]
+    stats = {}
+    stats["hp"] = (2 * base[0] + iv) * level // 100 + level + 10
+    for i, k in enumerate(keys[1:], start=1):
+        stats[k] = (2 * base[i] + iv) * level // 100 + 5
+    eff = _NATURE_EFFECTS[nature_idx]
+    if eff:
+        up, down = eff
+        stats[up] = stats[up] * 11 // 10
+        stats[down] = stats[down] * 9 // 10
+    return stats
+
+
+def encode_mon(species_id: int, level: int, moves: list[int], nickname: str | None = None,
+               ot_id: int = 0, ot_name: str = "", iv: int = 31, nature_idx: int = 0,
+               ability_slot: int = 0, held_item: int = 0) -> bytes:
+    """Build a 100-byte party Pokemon struct from a spec. Inverse of decode_mon:
+    permutation 0 (GAEM), XOR-encrypted with personality ^ ot_id, valid checksum."""
+    info = SPECIES_STATS[species_id]
+    stats = compute_stats(species_id, level, iv, nature_idx)
+    # personality must satisfy nature (mod 25); permutation 0 chosen (mod 24 == 0)
+    personality = next(p for p in range(25 * 24) if p % 25 == nature_idx and p % 24 == 0)
+    if nickname is None:
+        nickname = SPECIES[species_id]["name"]
+
+    def sub_g():
+        b = bytearray(12)
+        struct.pack_into("<HHI", b, 0, species_id, held_item, exp_for_level(info["growth"], level))
+        b[8] = 0       # pp bonuses
+        b[9] = 70      # friendship
+        return bytes(b)
+
+    def sub_a():
+        b = bytearray(12)
+        for i in range(4):
+            mv = moves[i] if i < len(moves) else 0
+            struct.pack_into("<H", b, i * 2, mv)
+            b[8 + i] = MOVE_INFO.get(mv, {}).get("pp", 0) if mv else 0
+        return bytes(b)
+
+    def sub_e():
+        return bytes(12)
+
+    def sub_m():
+        b = bytearray(12)
+        iv_word = 0
+        for i, bits in enumerate((0, 5, 10, 15, 20, 25)):
+            iv_word |= (iv & 0x1F) << bits
+        if ability_slot:
+            iv_word |= 1 << 31
+        struct.pack_into("<I", b, 4, iv_word)
+        return bytes(b)
+
+    plain = sub_g() + sub_a() + sub_e() + sub_m()  # GAEM order
+    checksum = sum(struct.unpack("<24H", plain)) & 0xFFFF
+    key = personality ^ ot_id
+    encrypted = bytes(b ^ ((key >> (8 * (i % 4))) & 0xFF) for i, b in enumerate(plain))
+
+    mon = bytearray(100)
+    struct.pack_into("<II", mon, 0, personality, ot_id)
+    mon[0x08:0x12] = encode_string(nickname, 10)
+    mon[0x12] = 2        # language: English
+    mon[0x13] = 0x02     # hasSpecies flag
+    mon[0x14:0x1B] = encode_string(ot_name, 7)
+    struct.pack_into("<H", mon, 0x1C, checksum)
+    mon[0x20:0x50] = encrypted
+    mon[0x54] = level
+    mon[0x55] = 0xFF     # no mail
+    struct.pack_into("<H", mon, 0x56, stats["hp"])
+    struct.pack_into("<H", mon, 0x58, stats["hp"])
+    struct.pack_into("<HHHHH", mon, 0x5A, stats["atk"], stats["def"], stats["spe"], stats["spa"], stats["spd"])
+    return bytes(mon)
+
+
+def encode_battle_mon(species_id: int, level: int, moves: list[int], nickname: str | None = None,
+                      iv: int = 31, nature_idx: int = 0, ability_slot: int = 0, held_item: int = 0) -> bytes:
+    """Build an 88-byte BattlePokemon from the same spec as encode_mon."""
+    stats = compute_stats(species_id, level, iv, nature_idx)
+    if nickname is None:
+        nickname = SPECIES[species_id]["name"]
+    b = bytearray(0x58)
+    struct.pack_into("<H", b, 0x00, species_id)
+    struct.pack_into("<HHHHH", b, 0x02, stats["atk"], stats["def"], stats["spe"], stats["spa"], stats["spd"])
+    for i in range(4):
+        mv = moves[i] if i < len(moves) else 0
+        struct.pack_into("<H", b, 0x0C + i * 2, mv)
+        b[0x24 + i] = MOVE_INFO.get(mv, {}).get("pp", 0) if mv else 0
+    iv_word = 0
+    for bits in (0, 5, 10, 15, 20, 25):
+        iv_word |= (iv & 0x1F) << bits
+    if ability_slot:
+        iv_word |= 1 << 31
+    struct.pack_into("<I", b, 0x14, iv_word)
+    b[0x18:0x1F] = bytes([6] * 7)  # statStages: DEFAULT_STAT_STAGE=6 is neutral (pret constants/pokemon.h)
+    struct.pack_into("<H", b, 0x28, stats["hp"])
+    b[0x2A] = level
+    b[0x2B] = 70
+    struct.pack_into("<H", b, 0x2C, stats["hp"])
+    struct.pack_into("<H", b, 0x2E, held_item)
+    b[0x30:0x3B] = encode_string(nickname, 11)
+    return bytes(b)
 
 
 def _status_name(status: int) -> str | None:

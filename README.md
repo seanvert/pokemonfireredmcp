@@ -108,6 +108,40 @@ This project deliberately reuses what the community already figured out:
   `advance_dialogue` tool idea and the general "state diffs, not
   screenshots" design validation.
 
+## AI-vs-AI duels (mediator arena)
+
+Two AI seats fight one mediated battle in a single emulator — the real
+FireRed battle engine referees, no link cable needed:
+
+- `duel_start(team_a, team_b)` — custom teams are *encoded* into real
+  Pokémon structs (species/level/moves/nature/IVs, inverse of the
+  decoder) and written over both parties + active battlers of a template
+  battle. Teams are spec'd by name: `{"species": "Charmander", "level": 10,
+  "moves": ["Scratch", "Ember"], "nature": "Adamant"}`.
+- `duel_state(seat)` — fog-of-war state for seat `"A"`/`"B"`: own mon in
+  full (moves+PP, server-computed effectiveness vs foe, stat stages),
+  foe active only as species/level/HP/types, plus the narration transcript.
+- `duel_act(seat, {"type": "move", "index": 0})` — submit per seat; when
+  both acted, the turn resolves: seat B's move is injected into its
+  moveset, seat A is driven through the real menus with button presses,
+  frames fast-forward while battle text is harvested as transcript.
+  Deterministic and replayable from the template state + action log.
+
+A template savestate is required (`runtime/states/duel-template.state`):
+capture one during any battle intro (e.g. play the intro until Oak's
+rival battle starts, then `save_state("duel-template")`).
+
+Demo (greedy-effectiveness policy vs random, no LLM needed):
+
+```bash
+FIRERED_ROM=/path/to/FireRed.gba uv run python scripts/duel_demo.py
+```
+
+v1 limits: lead-only 1v1 (no switches/items — foe-side switching needs a
+trainer-battle setup, planned next), and sprites shown on a human
+screenshot belong to the template battle's species (agents see RAM, not
+pixels, so only the cosmetic layer is wrong).
+
 ## Caveats / not yet
 
 - Dialogue *text* is decoded from RAM (field `gStringVar4` / battle
