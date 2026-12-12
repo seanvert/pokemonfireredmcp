@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "firered-mcp"
+version = "0.1.0"
+description = "MCP server that lets an agent play Pokemon FireRed from structured RAM state instead of screenshots"
+readme = "README.md"
+# The `mgba` PyPI wheel (mGBA's official Python bindings) ships binaries for
+# CPython 3.10/3.11 only, hence the pin.
+requires-python = ">=3.10,<3.12"
+dependencies = [
+    "mgba==0.10.2",
+    "mcp>=1.2,<2",
+]
+
+[project.scripts]
+firered-mcp = "firered_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/firered_mcp"]
