@@ -15,8 +15,8 @@ import struct
 import time
 from pathlib import Path
 
-from .data import ITEM_NAMES
-from .gen3 import decode_mon, decode_string
+from .data import ITEM_NAMES, MAP_NAMES
+from .gen3 import decode_battle_mon, decode_message, decode_mon, decode_string
 
 # --- fixed RAM addresses (US FireRed) ---------------------------------------
 SB1_BASE = 0x0202552C           # &gSaveBlock1 (before ASLR offset)
@@ -27,7 +27,44 @@ G_ENEMY_PARTY = 0x0202402C      # gEnemyParty[6]
 G_PLAYER_PARTY = 0x02024284     # gPlayerParty[6] (working copy mirrored from SB1)
 PARTY_COUNT_ADDRS = 0x02024028  # u8 gPlayerPartyCount, u8 gEnemyPartyCount
 G_BATTLE_TYPE_FLAGS = 0x02022B4C  # u32
-G_BATTLE_OUTCOME = 0x02022AB8     # u8 (battle_outcome_A)
+G_BATTLE_OUTCOME = 0x02023E8A     # u8 (pret symbol gBattleOutcome in pokefirered.sym)
+G_BATTLE_MONS = 0x02023BE4        # BattlePokemon[4], 0x58 each
+G_MAIN = 0x030030F0               # gMain; callback2 at +4 (pokebot-gen3 approach)
+FIELD_STRING_VAR4 = 0x02021D18    # expanded field dialogue buffer (0x3E8 bytes)
+BATTLE_STRING = 0x0202298C        # expanded battle message buffer (0x12C bytes)
+TEXT_PRINTERS = 0x02020034        # sTextPrinters[32], stride 0x24:
+#   +0x00 currentChar ptr, +0x04 windowId, +0x1B active, +0x1C state
+
+# callback2 function address (thumb bit cleared) -> game mode.
+# Addresses from pret pokefirered rev0 symbol table (as shipped by pokebot-gen3).
+CB2_MODES = {
+    0x080565B4: "overworld",        # CB2_Overworld
+    0x080565A8: "overworld",        # CB2_OverworldBasic
+    0x08011100: "battle",           # BattleMainCB2
+    0x0800FD9C: "battle_starting",  # CB2_InitBattle
+    0x08010508: "battle_starting",  # CB2_HandleStartBattle
+    0x0807FB40: "battle_ending",    # CB2_EndWildBattle
+    0x08078914: "title",            # CB2_InitTitleScreen
+    0x08078B9C: "title",            # CB2_TitleScreenRun
+    0x0800C2D4: "main_menu",        # CB2_MainMenu
+    0x0805671C: "map_change",       # CB2_LoadMap
+    0x0805674C: "map_change",       # CB2_LoadMap2
+    0x080C9BFC: "map_change",       # CB2_DoChangeMap
+    0x080566A4: "whiteout",         # CB2_WhiteOut
+    0x08107EE0: "bag_menu",         # CB2_BagMenuRun
+    0x0811EBA0: "party_menu",       # CB2_UpdatePartyMenu
+    0x0811EBD0: "party_menu",       # CB2_InitPartyMenu
+    0x0808CDC4: "storage",          # CB2_PokeStorage
+    0x0809D9E0: "naming",           # CB2_LoadNamingScreen
+    0x0809FB70: "naming",           # CB2_NamingScreen
+    0x080CE710: "evolution",        # CB2_EvolutionSceneUpdate
+    0x08047044: "egg_hatch",        # CB2_EggHatch_0
+    0x08047338: "egg_hatch",        # CB2_EggHatch_1
+    0x080EC870: "intro",            # CB2_SetUpIntro
+    0x080EC9D4: "intro",            # CB2_Intro
+    0x08122D78: "summary",          # CB2_ShowPokemonSummaryScreen
+    0x08137EE8: "summary",          # CB2_RunPokemonSummaryScreen
+}
 
 # --- SaveBlock1 field offsets (pret global.h) --------------------------------
 SB1_POS = 0x00        # Coords16 {s16 x, s16 y}
@@ -154,17 +191,61 @@ class Emulator:
             return self._sb_cache
         return None
 
+    # --- dialogue / mode / battle helpers -------------------------------------
+    def read_dialogue(self) -> dict | None:
+        """Currently displayed message, if a text printer is actively
+        printing dialogue/battle text. Gated on the printer's active flag
+        (the buffers keep stale text after the box closes)."""
+        printers = self.read_bytes(TEXT_PRINTERS, 32 * 0x24)
+        for i in range(32):
+            base = i * 0x24
+            if not printers[base + 0x1B]:
+                continue
+            cur = struct.unpack_from("<I", printers, base)[0]
+            if FIELD_STRING_VAR4 <= cur < FIELD_STRING_VAR4 + 0x3E8:
+                text = decode_message(self.read_bytes(FIELD_STRING_VAR4, 0x3E8))
+                if text:
+                    return {"text": text, "source": "field"}
+            if BATTLE_STRING <= cur < BATTLE_STRING + 0x12C:
+                text = decode_message(self.read_bytes(BATTLE_STRING, 0x12C))
+                if text:
+                    return {"text": text, "source": "battle"}
+        return None
+
+    def game_mode(self) -> tuple[str, int]:
+        cb2 = self.read_u32(G_MAIN + 4)
+        return CB2_MODES.get(cb2 - 1, "unknown"), cb2
+
     # --- structured state -------------------------------------------------------
     def get_state(self) -> dict:
         frame = self.core.frame_counter
         battle_flags = self.read_u32(G_BATTLE_TYPE_FLAGS)
+        mode, callback2 = self.game_mode()
         state: dict = {
             "frame": frame,
+            "mode": mode,
+            "callback2": hex(callback2),
             "in_battle": battle_flags != 0,
             "battle_type_flags": battle_flags,
         }
+        dialogue = self.read_dialogue()
+        if dialogue:
+            state["dialogue"] = dialogue
         if battle_flags:
             state["battle_outcome"] = self.read_bytes(G_BATTLE_OUTCOME, 1)[0]
+            battlers = []
+            for b in range(4):
+                raw = self.read_bytes(G_BATTLE_MONS + b * 0x58, 0x58)
+                if any(raw):
+                    mon = decode_battle_mon(raw)
+                    if mon["species_id"]:
+                        battlers.append(mon)
+            if battlers:
+                state["battle"] = {
+                    "player_active": battlers[0],
+                    "opponent_active": battlers[1] if len(battlers) > 1 else None,
+                    "partners": battlers[2:],
+                }
 
         enemy = []
         for i in range(6):
@@ -235,7 +316,10 @@ class Emulator:
                 "coins": (self.read_u16(sb1 + SB1_COINS) ^ enc_key) & 0xFFFF,
                 "badges": badges,
             },
-            "position": {"map_group": grp, "map_num": num, "warp_id": warp, "x": x, "y": y},
+            "position": {
+                "map_group": grp, "map_num": num, "warp_id": warp, "x": x, "y": y,
+                "map_name": MAP_NAMES.get((grp, num)),
+            },
             "party_count": len(party),
             "party": party,
             "bag": bag,
@@ -267,6 +351,92 @@ class Emulator:
     def reset(self) -> None:
         self.core.reset()
         self._sb_cache = None
+
+    def _read_position(self, sb1: int) -> tuple[int, int, int, int]:
+        head = self.read_bytes(sb1, 8)
+        x, y = struct.unpack_from("<hh", head, SB1_POS)
+        return head[SB1_LOCATION], head[SB1_LOCATION + 1], x, y
+
+    def navigate(self, direction: str, tiles: int = 1) -> dict:
+        """Hold a direction until the player has moved `tiles` tiles
+        (the joybus_mcp `navigate` idea: distance in tiles, not frames).
+        Stops early on map change or when blocked for 45 frames."""
+        key = direction.upper()
+        if key not in ("UP", "DOWN", "LEFT", "RIGHT"):
+            raise ValueError(f"direction must be UP/DOWN/LEFT/RIGHT, got {direction!r}")
+        ptrs = self.saveblock_ptrs()
+        if not ptrs:
+            raise RuntimeError("game not started; cannot navigate")
+        sb1 = ptrs[0]
+        start = self._read_position(sb1)
+        self.core.set_keys(self._key_bits[key])
+        moved = 0
+        last = start
+        last_change_frame = 0
+        frames = 0
+        max_frames = tiles * 40 + 300
+        outcome = "timeout"
+        while frames < max_frames:
+            self.core.run_frame()
+            frames += 1
+            cur = self._read_position(sb1)
+            if cur != last:
+                if cur[:2] != last[:2]:
+                    outcome = "map_changed"
+                    last = cur
+                    break
+                moved += abs(cur[2] - last[2]) + abs(cur[3] - last[3])
+                last = cur
+                last_change_frame = frames
+                if moved >= tiles:
+                    outcome = "reached"
+                    break
+            elif frames - last_change_frame > 45 and frames > 45:
+                outcome = "blocked"
+                break
+        self.core.set_keys()
+        self.run_frames(6)
+        return {
+            "direction": key,
+            "tiles_requested": tiles,
+            "tiles_moved": moved,
+            "outcome": outcome,
+            "frames": frames,
+            "position": self._read_position(sb1),
+        }
+
+    def advance_dialogue(self, timeout_frames: int = 2400) -> dict:
+        """Press A through dialogue until no text printer is active
+        (agent-oak's advance_dialogue idea). Returns the distinct message
+        pages seen. Stops at buttons/prompts only by selecting with A."""
+        pages: list[str] = []
+        seen: set[str] = set()
+        elapsed = 0
+        idle = 0
+        while elapsed < timeout_frames:
+            dlg = self.read_dialogue()
+            if dlg is None:
+                self.run_frames(20)
+                elapsed += 20
+                idle += 20
+                if idle >= 60:
+                    break
+                continue
+            idle = 0
+            # Buffers hold the whole multi-page message; split on page
+            # breaks so callers get one entry per displayed page.
+            for chunk in dlg["text"].split("\n\n"):
+                chunk = chunk.strip()
+                if chunk and chunk not in seen:
+                    seen.add(chunk)
+                    pages.append(chunk)
+            self.press(["A"], hold_frames=6, settle_frames=12)
+            elapsed += 18
+        return {
+            "pages": pages,
+            "frames_used": elapsed,
+            "ended": "dialogue_closed" if idle >= 60 else "timeout",
+        }
 
     # --- savestates / screenshot --------------------------------------------------
     def save_state(self, name: str) -> Path:

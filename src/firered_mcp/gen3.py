@@ -44,7 +44,63 @@ def decode_string(raw: bytes) -> str:
         if b == 0xFF:
             break
         out.append(CHARMAP.get(b, f"<{b:02X}>"))
-    return "".join(out).rstrip()
+    return "".join(out).replace("\u3000", " ").rstrip()
+
+
+# Gen III message control codes (post-expansion buffers: placeholders are
+# already substituted by the game before printing).
+_CTRL_RENDER = {
+    0xFA: "\n\n",  # \l  page break (wait for key)
+    0xFB: "\n\n",  # \p  paragraph break (wait for key)
+    0xFE: "\n",    # \n  line break
+}
+
+
+def decode_message(raw: bytes) -> str:
+    """Decode a full dialogue/battle message buffer with control codes
+    rendered as newlines. Returns '' when the buffer is empty."""
+    out = []
+    for b in raw:
+        if b == 0xFF:
+            break
+        if b in _CTRL_RENDER:
+            out.append(_CTRL_RENDER[b])
+        elif 0xF0 <= b <= 0xFD:
+            continue  # other controls (\u \v colour etc.): drop
+        else:
+            out.append(CHARMAP.get(b, f"<{b:02X}>"))
+    text = "".join(out).replace("\u3000", " ")
+    lines = [ln.rstrip() for ln in text.split("\n")]
+    return "\n".join(lines).strip()
+
+
+def decode_battle_mon(data: bytes) -> dict:
+    """Decode one 88-byte BattlePokemon (gBattleMons slot). Offsets per
+    pret pokemon.h struct BattlePokemon (verified on a live battle)."""
+    species_id = struct.unpack_from("<H", data, 0)[0]
+    sp = SPECIES.get(species_id)
+    moves = []
+    for i in range(4):
+        mv = struct.unpack_from("<H", data, 0x0C + i * 2)[0]
+        if mv:
+            moves.append({
+                "id": mv,
+                "name": MOVE_NAMES.get(mv, f"move#{mv}"),
+                "pp": data[0x24 + i],
+                "pp_ups": (data[0x3B] >> (2 * i)) & 0x3,
+            })
+    return {
+        "species_id": species_id,
+        "species_name": sp["name"].title() if sp else None,
+        "national_dex": sp["national"] if sp else None,
+        "nickname": decode_string(data[0x30:0x3B]),
+        "level": data[0x2A],
+        "hp": struct.unpack_from("<H", data, 0x28)[0],
+        "max_hp": struct.unpack_from("<H", data, 0x2C)[0],
+        "moves": moves,
+        "held_item_id": struct.unpack_from("<H", data, 0x2E)[0] or None,
+        "status1": struct.unpack_from("<I", data, 0x4C)[0],
+    }
 
 
 def _status_name(status: int) -> str | None:

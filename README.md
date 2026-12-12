@@ -76,23 +76,45 @@ maintains for the copy.
 
 | Tool | What it does |
 |---|---|
-| `get_state(compact=True)` | Decoded state: player (name, money, badges, playtime), position (map group/num, x, y), party (species, national dex #, nickname, level, HP, status, moves+PP, held item, nature), enemy party in battle, frame |
+| `get_state(compact=True)` | Decoded state: game mode (from `gMain.callback2`), current dialogue text, player (name, money, badges, playtime), position (map name + group/num, x, y), party (species, national dex #, nickname, level, HP, status, moves+PP, held item, nature), enemy party + active battlers in battle, frame |
 | `press(buttons, hold_frames=8, settle_frames=24)` | Tap/hold `A B START SELECT UP DOWN LEFT RIGHT L R` (list = combo), returns `{events, state}` |
 | `advance(frames=60)` | Run frames with no input (let text print / animations play), returns events+state |
 | `wait_until(condition, timeout_frames=3600)` | Run until a state condition: `any_change`, `position_changed`, `map_changed`, `battle_started`, `battle_ended`, `hp_changed`, `party_changed`, `money_changed` |
+| `navigate(direction, tiles=1)` | Walk UP/DOWN/LEFT/RIGHT for a number of *tiles* (measured from RAM position); stops if blocked or the map changes |
+| `advance_dialogue(timeout_frames=2400)` | Press A through the current conversation until the text box closes; returns every dialogue page seen (field or battle text from RAM) |
 | `read_memory(address, length=64)` | Raw RAM read (hex) — escape hatch, ≤4096 bytes |
 | `write_memory(address, hex_value)` | Raw RAM write — warp/heal/corrupt at will |
 | `save_state(name)` / `load_state(name)` / `list_states()` | Full emulator savestates in `runtime/states/` |
 | `reset()` | Power-cycle to the title screen |
 | `screenshot()` | Saves a PNG to `runtime/shots/` and returns the path (for humans; not sent to the model) |
 
+## Prior art (standing on shoulders)
+
+This project deliberately reuses what the community already figured out:
+
+- **[pret/pokefirered](https://github.com/pret/pokefirered)** — decompilation
+  struct layouts (`SaveBlock1/2`, `Pokemon`, `BattlePokemon`, `Window`),
+  species/move/item tables, `map_groups.json` map names.
+- **[40Cakes/pokebot-gen3](https://github.com/40Cakes/pokebot-gen3)** — the
+  mature mGBA-Python shiny bot. Borrowed: pret `.sym` symbol tables for
+  exact addresses (rev0 == our ROM's version byte 0), and the
+  `gMain.callback2` → game-mode detection trick.
+- **[tandalesc/joybus_mcp](https://github.com/tandalesc/joybus_mcp)** — GBA
+  MCP server. Borrowed: FireRed dialog buffer address (`gStringVar4`),
+  `BattlePokemon` field offsets (cross-checked vs pret), and the
+  `navigate(direction, tiles)` tool shape.
+- **[kondrauer/agent-oak](https://github.com/kondrauer/agent-oak)** — LLM
+  plays Pokémon Red from structured state over MCP. Borrowed: the
+  `advance_dialogue` tool idea and the general "state diffs, not
+  screenshots" design validation.
+
 ## Caveats / not yet
 
-- On-screen dialogue text isn't decoded yet (it's tilemap-rendered), so
-  the agent advances conversations by pressing `A`; `press` +
-  `wait_until` + state diffs carry it a long way, and battle turns are
-  fully observable via HP/move state. Dialog decoding is the natural
-  next step.
+- Dialogue *text* is decoded from RAM (field `gStringVar4` / battle
+  `gDisplayedStringBattle`, gated on the active text printer), but menu
+  cursors (YES/NO prompts, battle command/move selection) are not yet
+  decoded — the agent picks by pressing directions/A and watching state
+  diffs. `advance_dialogue` selects YES-by-default like a human mashing A.
 - Addresses target US FireRed (BPRE). ROM hacks that keep the vanilla
   layout mostly work structurally (a Radical Red savestate decodes
   position/party slots), but Radical Red *removes* the Pokémon XOR

@@ -168,6 +168,30 @@ def wait_until(condition: str = "any_change", timeout_frames: int = 3600, compac
 
 
 @mcp.tool()
+def navigate(direction: str, tiles: int = 1, compact: bool = True) -> dict:
+    """Walk in a direction (UP/DOWN/LEFT/RIGHT) for a number of *tiles*
+    (not frames — distance is measured from RAM position each step).
+    Stops early if blocked or the map changes. Returns events + state."""
+    with _lock:
+        game = _get_game()
+        before, _ = _snapshot()
+        result = game.navigate(direction, tiles)
+        state, _ = _snapshot()
+    return {**result, "events": diff_snapshots(before, state), "state": _compact(state) if compact else state}
+
+
+@mcp.tool()
+def advance_dialogue(timeout_frames: int = 2400) -> dict:
+    """Mash A through the current conversation until the text box closes,
+    returning every distinct message page seen (field or battle text,
+    read from RAM). Ends at timeout or when dialogue is gone."""
+    with _lock:
+        result = _get_game().advance_dialogue(timeout_frames)
+        state, _ = _snapshot()
+    return {**result, "state": _compact(state)}
+
+
+@mcp.tool()
 def read_memory(address: int, length: int = 64) -> dict:
     """Raw RAM read. Address is a GBA bus address, e.g. 0x02024284 (player
     party) or 0x03005008 (SaveBlock1 pointer). length is capped at 4096."""
