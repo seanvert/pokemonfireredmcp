@@ -247,7 +247,8 @@ def reset() -> dict:
 
 
 @mcp.tool()
-def duel_start(team_a: list[dict], team_b: list[dict], template_state: str = "duel-template") -> dict:
+def duel_start(team_a: list[dict], team_b: list[dict], template_state: str = "duel-template",
+               items_a: dict | None = None, items_b: dict | None = None) -> dict:
     """Start a mediated AI-vs-AI lead duel (1 mon per side) in the emulator.
 
     team_a/team_b: [{"species": "Charmander", "level": 10,
@@ -259,7 +260,7 @@ def duel_start(team_a: list[dict], team_b: list[dict], template_state: str = "du
     global _arena
     with _lock:
         _arena = DuelArena(_get_game(), template_state)
-        return _arena.setup(team_a, team_b)
+        return _arena.setup(team_a, team_b, items_a=items_a, items_b=items_b)
 
 
 @mcp.tool()
@@ -275,17 +276,21 @@ def duel_state(seat: str) -> dict:
 
 @mcp.tool()
 def duel_act(seat: str, action: dict) -> dict:
-    """Submit one seat's action: {"type": "move", "index": 0} (index into
-    your move list) or {"type": "forfeit"}. When both seats have acted,
-    the turn resolves (transcript returned); otherwise returns
-    waiting_for the other seat."""
+    """Submit one seat's action: {"type": "move", "index": 0},
+    {"type": "switch", "index": <party slot>},
+    {"type": "item", "item": "Potion", "target_slot": <slot>}, or
+    {"type": "forfeit"}.
+    When both seats have acted, the turn resolves (transcript returned).
+    If a mon fainted, the result contains needs_replacement=<seat> and
+    that seat must answer with a switch action next. If the foe is about
+    to send out a new mon, the result contains trainer_prompt=True and
+    seat A answers {"type": "stay"} or a switch."""
     with _lock:
         if _arena is None:
             raise ValueError("no duel running; call duel_start first")
-        ack = _arena.submit(seat, action)
-        if ack.get("waiting_for"):
-            return ack
-        result = _arena.resolve_turn()
+        result = _arena.act(seat, action)
+        if result.get("accepted"):
+            return result
         return {**result, "state": _arena.state_for(seat)}
 
 

@@ -99,8 +99,10 @@ def decode_battle_mon(data: bytes) -> dict:
         "max_hp": struct.unpack_from("<H", data, 0x2C)[0],
         "moves": moves,
         "held_item_id": struct.unpack_from("<H", data, 0x2E)[0] or None,
+        # statStages is indexed by STAT_* id: [0]=HP (unused), then
+        # atk/def/spe/spa/spd/acc/eva at +1..+7. Neutral stage = 6.
         "stat_stages": {
-            name: data[0x18 + i] - 6
+            name: data[0x18 + i + 1] - 6
             for i, name in enumerate(("atk", "def", "spe", "spa", "spd", "acc", "eva"))
         },
         "status1": struct.unpack_from("<I", data, 0x4C)[0],
@@ -124,9 +126,9 @@ def species_by_name(name: str | int) -> int:
 def move_by_name(name: str | int) -> int:
     if isinstance(name, int):
         return name
-    key = name.strip().upper()
+    key = "".join(c for c in name.strip().upper() if c.isalnum())
     for mid, mname in MOVE_NAMES.items():
-        if mname.upper() == key:
+        if "".join(c for c in mname.upper() if c.isalnum()) == key:
             return mid
     raise ValueError(f"unknown move {name!r}")
 
@@ -136,7 +138,8 @@ def effectiveness(move_id: int, defender_species: int) -> float:
     from .data import SPECIES_STATS, TYPE_CHART
     atk_type = MOVE_INFO.get(move_id, {}).get("type", 0)
     mul = 1.0
-    for dt in SPECIES_STATS[defender_species]["types"]:
+    # pret species_info lists single-type species as {TYPE_X, TYPE_X} — dedupe!
+    for dt in dict.fromkeys(SPECIES_STATS[defender_species]["types"]):
         mul *= TYPE_CHART.get((atk_type, dt), 10) / 10
     return mul
 
@@ -277,13 +280,74 @@ def encode_battle_mon(species_id: int, level: int, moves: list[int], nickname: s
     if ability_slot:
         iv_word |= 1 << 31
     struct.pack_into("<I", b, 0x14, iv_word)
-    b[0x18:0x1F] = bytes([6] * 7)  # statStages: DEFAULT_STAT_STAGE=6 is neutral (pret constants/pokemon.h)
+    b[0x18:0x20] = bytes([6] * 8)  # statStages[STAT_HP..STAT_EVASION]: DEFAULT_STAT_STAGE=6
     struct.pack_into("<H", b, 0x28, stats["hp"])
     b[0x2A] = level
     b[0x2B] = 70
     struct.pack_into("<H", b, 0x2C, stats["hp"])
     struct.pack_into("<H", b, 0x2E, held_item)
     b[0x30:0x3B] = encode_string(nickname, 11)
+    return bytes(b)
+
+
+def _decrypt_substructs(data: bytes) -> tuple[bytes, dict[str, bytes], int, int]:
+    personality, ot_id = struct.unpack_from("<II", data, 0)
+    key = personality ^ ot_id
+    plain = bytes(b ^ ((key >> (8 * (i % 4))) & 0xFF) for i, b in enumerate(data[0x20:0x50]))
+    order = SUBSTRUCT_ORDERS[personality % 24]
+    subs = {order[i]: plain[i * 12:(i + 1) * 12] for i in range(4)}
+    return plain, subs, personality, ot_id
+
+
+def patch_party_mon(raw: bytes, hp: int | None = None, status: int | None = None,
+                    pp_list: list[int] | None = None) -> bytes:
+    """Return a copy of a 100-byte party mon with hp/status/PP updated
+    (re-encrypting substructures; plain fields written directly)."""
+    mon = bytearray(raw)
+    if pp_list is not None:
+        personality, ot_id = struct.unpack_from("<II", mon, 0)
+        key = personality ^ ot_id
+        plain = bytearray(b ^ ((key >> (8 * (i % 4))) & 0xFF) for i, b in enumerate(mon[0x20:0x50]))
+        order = SUBSTRUCT_ORDERS[personality % 24]
+        a_off = order.index("A") * 12
+        for i, pp in enumerate(pp_list):
+            plain[a_off + 8 + i] = pp & 0xFF
+        mon[0x20:0x50] = bytes(b ^ ((key >> (8 * (i % 4))) & 0xFF) for i, b in enumerate(plain))
+        checksum = sum(struct.unpack("<24H", bytes(plain))) & 0xFFFF
+        struct.pack_into("<H", mon, 0x1C, checksum)
+    if hp is not None:
+        struct.pack_into("<H", mon, 0x56, hp)
+    if status is not None:
+        struct.pack_into("<I", mon, 0x50, status)
+    return bytes(mon)
+
+
+def battle_mon_from_party(raw: bytes) -> bytes:
+    """Convert a 100-byte party mon into an 88-byte BattleMon, mirroring
+    the engine's own party->battle copy (stats/PP/IVs/nickname carried over)."""
+    _, subs, personality, ot_id = _decrypt_substructs(raw)
+    g, a, misc = subs["G"], subs["A"], subs["M"]
+    b = bytearray(0x58)
+    struct.pack_into("<H", b, 0x00, struct.unpack_from("<H", g, 0)[0])          # species
+    b[0x02:0x0C] = raw[0x5A:0x64]                                                # atk def spe spa spd
+    b[0x0C:0x14] = a[0:8]                                                        # moves
+    b[0x14:0x18] = misc[4:8]                                                     # IV word
+    b[0x18:0x20] = bytes([6] * 8)                                                # stat stages neutral
+    b[0x20] = 0                                                                  # ability (filled by engine from species)
+    struct.pack_into("<H", b, 0x21, 0)                                           # types placeholder
+    b[0x24:0x28] = a[8:12]                                                       # PP
+    struct.pack_into("<H", b, 0x28, struct.unpack_from("<H", raw, 0x56)[0])     # hp
+    b[0x2A] = raw[0x54]                                                          # level
+    b[0x2B] = g[9]                                                               # friendship
+    struct.pack_into("<H", b, 0x2C, struct.unpack_from("<H", raw, 0x58)[0])     # maxHP
+    struct.pack_into("<H", b, 0x2E, struct.unpack_from("<H", g, 2)[0])          # held item
+    b[0x30:0x3B] = raw[0x08:0x13]                                                # nickname (11B incl terminator area)
+    b[0x3B] = g[8]                                                               # pp bonuses
+    b[0x3C:0x43] = raw[0x14:0x1B]                                                # OT name
+    struct.pack_into("<I", b, 0x44, struct.unpack_from("<I", g, 4)[0])          # exp
+    struct.pack_into("<I", b, 0x48, personality)
+    struct.pack_into("<I", b, 0x4C, struct.unpack_from("<I", raw, 0x50)[0])     # status1
+    struct.pack_into("<I", b, 0x54, ot_id)
     return bytes(b)
 
 

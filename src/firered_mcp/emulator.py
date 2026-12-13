@@ -134,7 +134,17 @@ class Emulator:
 
     # --- raw memory -----------------------------------------------------------
     def read_bytes(self, address: int, length: int) -> bytes:
+        # Fast path: 32-bit bus reads (4x fewer FFI calls) for aligned reads.
+        if length >= 16 and address % 4 == 0:
+            words = self.core.memory.u32[address:address + length:4]
+            return struct.pack(f"<{len(words)}I", *words)[:length]
         return bytes(self.core.memory.u8[address:address + length])
+
+    def video_rgba_bytes(self) -> tuple[int, int, bytes]:
+        """Current framebuffer as (width, height, RGBX bytes) for viewers."""
+        from mgba._pylib import ffi
+        w, h = self._video.width, self._video.height
+        return w, h, bytes(ffi.buffer(self._video.buffer)[: w * h * 4])
 
     def write_bytes(self, address: int, data: bytes) -> None:
         view = self.core.memory.u8
@@ -327,9 +337,17 @@ class Emulator:
         return state
 
     # --- input / time -----------------------------------------------------------
+    frame_callback = None  # optional callable() invoked after every frame (viewers)
+
     def run_frames(self, n: int) -> None:
+        cb = self.frame_callback
         for _ in range(n):
             self.core.run_frame()
+            if cb is not None:
+                try:
+                    cb()
+                except Exception:
+                    self.frame_callback = None  # viewer died; emulation continues
 
     def press(self, buttons: list[str], hold_frames: int = 8, settle_frames: int = 0) -> None:
         bits = []

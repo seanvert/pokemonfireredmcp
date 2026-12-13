@@ -113,23 +113,43 @@ This project deliberately reuses what the community already figured out:
 Two AI seats fight one mediated battle in a single emulator — the real
 FireRed battle engine referees, no link cable needed:
 
-- `duel_start(team_a, team_b)` — custom teams are *encoded* into real
-  Pokémon structs (species/level/moves/nature/IVs, inverse of the
-  decoder) and written over both parties + active battlers of a template
-  battle. Teams are spec'd by name: `{"species": "Charmander", "level": 10,
-  "moves": ["Scratch", "Ember"], "nature": "Adamant"}`.
-- `duel_state(seat)` — fog-of-war state for seat `"A"`/`"B"`: own mon in
-  full (moves+PP, server-computed effectiveness vs foe, stat stages),
-  foe active only as species/level/HP/types, plus the narration transcript.
-- `duel_act(seat, {"type": "move", "index": 0})` — submit per seat; when
-  both acted, the turn resolves: seat B's move is injected into its
-  moveset, seat A is driven through the real menus with button presses,
-  frames fast-forward while battle text is harvested as transcript.
+- `duel_start(team_a, team_b)` — custom teams (1–6 mons per side) are
+  *encoded* into real Pokémon structs (species/level/moves/nature/IVs,
+  inverse of the decoder) and written over both parties + active
+  battlers of a template trainer battle. Teams are spec'd by name:
+  `{"species": "Charmander", "level": 10, "moves": ["Scratch", "Ember"],
+  "nature": "Adamant"}`.
+- `duel_state(seat)` — fog-of-war state for seat `"A"`/`"B"`: own active
+  mon + bench in full (moves+PP, server-computed effectiveness vs foe,
+  stat stages), foe only as active species/level/HP/types + seen/fainted
+  species tracking, plus the narration transcript.
+- `duel_act(seat, action)` — actions: `{"type": "move", "index": 0}`,
+  `{"type": "switch", "index": <party slot>}`, `{"type": "forfeit"}`.
+  When both seats acted, the turn resolves: seat B's choice is injected
+  (move into its moveset; switch via BattleMon + `gBattlerPartyIndexes`
+  rewrite after HP/status/PP sync), seat A is driven through the real
+  menus with closed-loop cursor navigation (cursors read from RAM,
+  pokebot-gen3 style), frames fast-forward while battle text is
+  harvested. If a mon faints with bench alive, execution freezes and
+  the result carries `needs_replacement` — that seat answers with a
+  switch action (seat A via the forced-send-out menu, seat B by
+  reordering its party so the engine sends out the chosen mon).
   Deterministic and replayable from the template state + action log.
 
-A template savestate is required (`runtime/states/duel-template.state`):
-capture one during any battle intro (e.g. play the intro until Oak's
-rival battle starts, then `save_state("duel-template")`).
+A template savestate is required. Preferred: a **pre-battle** template
+(`runtime/states/duel-pret.state`) — play the intro until Green stops
+you in Oak's lab ("Wait, KARL!") *before* the battle starts, then
+`save_state("duel-pret")`. The arena then writes teams before battle
+init, so the engine loads correct sprites for both leads (and every
+engine-driven switch). A mid-battle template (`duel-template.state`)
+also works, but sprites then belong to the template battle's species.
+
+Items: `duel_start(..., items_a={"Potion": 2}, items_b={"Potion": 1})`
+stocks both seats (healing/status/revive items). Use with
+`{"type": "item", "item": "Potion", "target_slot": 0}` — seat A goes
+through the real bag menus, seat B's effect is applied directly.
+Watch a duel live with `scripts/duel_demo.py --watch` (tkinter window
+showing the framebuffer).
 
 Demo (greedy-effectiveness policy vs random, no LLM needed):
 
@@ -137,10 +157,11 @@ Demo (greedy-effectiveness policy vs random, no LLM needed):
 FIRERED_ROM=/path/to/FireRed.gba uv run python scripts/duel_demo.py
 ```
 
-v1 limits: lead-only 1v1 (no switches/items — foe-side switching needs a
-trainer-battle setup, planned next), and sprites shown on a human
-screenshot belong to the template battle's species (agents see RAM, not
-pixels, so only the cosmetic layer is wrong).
+Limits: items are healing/status/revive only (no Poké Balls/X-items in
+duels); seat B's *voluntary* switches are injected without an engine
+send-out animation, so its sprite lags the species change until the
+next engine-driven send-out (agents see RAM, not pixels — cosmetic
+only). Forfeit ends the duel by fiat rather than via the RUN menu.
 
 ## Caveats / not yet
 
