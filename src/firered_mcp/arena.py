@@ -54,6 +54,7 @@ G_PALETTE_FADE = 0x02037AB8            # busy flag: byte+7 & 0x80
 G_BATTLER_PARTY_INDEXES = 0x02023BCE   # u16[4]
 G_BATTLE_PARTY_ORDER = 0x0203B0DC      # 3 bytes, nibble-packed party slots in battle display order
 G_BATTLE_OUTCOME_ADDR = 0x02023E8A
+G_INTRO_SLIDE_FLAGS = 0x02023F4C  # u16; bit0 gates SpriteCB_FaintSlideAnim (pret battle_main.c)
 PLAYER_COUNT_BYTE = 0x02024029
 ENEMY_COUNT_BYTE = 0x0202402A
 
@@ -269,9 +270,30 @@ class DuelArena:
     def _party_raw(self, side: str, slot: int) -> bytes:
         return self.emu.read_bytes(PARTY_BASE[side] + slot * 100, 100)
 
+    def _battle_order(self) -> list[int]:
+        """gBattlePartyCurrentOrder nibbles: original party indices in
+        current array order (engine swaps array entries on switch)."""
+        order_bytes = self.emu.read_bytes(G_BATTLE_PARTY_ORDER, 3)
+        nibbles = []
+        for idx in range(6):
+            byte = order_bytes[idx // 2]
+            nibbles.append((byte >> 4) if idx % 2 == 0 else (byte & 0xF))
+        return nibbles
+
     def _active_slot(self, side: str) -> int:
-        return struct.unpack_from("<H", self.emu.read_bytes(G_BATTLER_PARTY_INDEXES, 8),
-                                  BATTLER_OF[side] * 2)[0]
+        """Current array position of the active mon.
+
+        gBattlerPartyIndexes holds the mon's *original* party index;
+        the engine swaps party array entries on switch, so convert
+        identity -> array position via gBattlePartyCurrentOrder.
+        (Enemy array is not swapped, identity == position there.)"""
+        identity = struct.unpack_from("<H", self.emu.read_bytes(G_BATTLER_PARTY_INDEXES, 8),
+                                      BATTLER_OF[side] * 2)[0]
+        if side == "A":
+            order = self._battle_order()[:self.team_size["A"]]
+            if identity in order:
+                return order.index(identity)
+        return identity
 
     def _active(self, side: str) -> dict:
         raw = self.emu.read_bytes(G_BATTLE_MONS + BATTLER_OF[side] * 0x58, 0x58)
@@ -383,35 +405,80 @@ class DuelArena:
                 self.emu.press(["A"], hold_frames=5, settle_frames=15)
                 frames += 20
             else:
+                # No dialogue detected: animations are playing. Don't mash
+                # A here — skipping switch-in/faint animations can leave
+                # gIntroSlideFlags set, which freezes the faint slide
+                # (SpriteCB_FaintSlideAnim gates on it) forever.
                 self.emu.run_frames(10)
                 frames += 10
 
     def _scroll_grid(self, cursor_addr: int, target: int):
-        """2x2 grid cursor navigation (pokebot-gen3 battle_menuing logic)."""
-        for _ in range(16):
-            cur = self.emu.read_bytes(cursor_addr, 1)[0]
-            if cur == target:
+        """2x2 grid cursor navigation with homing.
+
+        The cursor byte can be stale at menu open (previous menu's last
+        value), which made the old closed-loop return instantly without
+        moving the real cursor. Homing (UP,UP,LEFT,LEFT clamps to cell 0
+        in these non-wrapping menus) re-syncs to a known position, then
+        counted steps land on the target; verify by byte readback."""
+        if target not in (0, 1, 2, 3):
+            raise ValueError(f"grid target must be 0..3, got {target}")
+        for _ in range(6):
+            for btn in ("UP", "UP", "LEFT", "LEFT"):
+                self.emu.press([btn], hold_frames=4, settle_frames=8)
+            if self.emu.read_bytes(cursor_addr, 1)[0] == 0:
+                break
+            self.emu.run_frames(10)
+        _dbg(f"grid homed addr={cursor_addr:#x} byte={self.emu.read_bytes(cursor_addr, 1)[0]} target={target}")
+        steps = (["RIGHT"] if target % 2 == 1 else []) + (["DOWN"] if target >= 2 else [])
+        for btn in steps:
+            self.emu.press([btn], hold_frames=4, settle_frames=10)
+        for _ in range(6):
+            if self.emu.read_bytes(cursor_addr, 1)[0] == target:
                 return
-            if cur in (1, 3) and target in (0, 2):
-                btn = "LEFT"
-            elif cur in (0, 2) and target in (1, 3):
-                btn = "RIGHT"
+            # a step was eaten: re-press the missing axis steps
+            cur = self.emu.read_bytes(cursor_addr, 1)[0]
+            if cur in (0, 2) and target in (1, 3):
+                self.emu.press(["RIGHT"], hold_frames=4, settle_frames=10)
+            elif cur in (1, 3) and target in (0, 2):
+                self.emu.press(["LEFT"], hold_frames=4, settle_frames=10)
             elif cur > 1 and target <= 1:
-                btn = "UP"
+                self.emu.press(["UP"], hold_frames=4, settle_frames=10)
+            elif cur < 2 and target >= 2:
+                self.emu.press(["DOWN"], hold_frames=4, settle_frames=10)
             else:
-                btn = "DOWN"
-            self.emu.press([btn], hold_frames=4, settle_frames=9)
+                break
+
+    def _clear_intro_slide_flag(self):
+        """Clear gIntroSlideFlags bit0 if stuck set.
+
+        SpriteCB_FaintSlideAnim won't move the fainting sprite while
+        this bit is set, and FreeMonSpriteAfterFaintAnim waits for the
+        sprite to slide off-screen — a stuck bit soft-locks the battle
+        at the faint anim. The bit is set on send-out (intro slide) and
+        cleared by the intro task when the slide completes; skipping
+        anims can strand it."""
+        flags = self.emu.read_u16(G_INTRO_SLIDE_FLAGS)
+        if flags & 1:
+            self.emu.write_u16(G_INTRO_SLIDE_FLAGS, flags & ~1)
+            _dbg("cleared stuck gIntroSlideFlags bit0")
 
     def _wait_party_menu_ready(self, max_frames: int = 3600):
         frames = 0
         while frames < max_frames:
             mode = self.emu.game_mode()[0]
             fading = self.emu.read_bytes(G_PALETTE_FADE + 7, 1)[0] & 0x80
-            # Also require no dialogue on top: tutorial/error text boxes
-            # overlay the party menu and eat directional input.
-            if mode == "party_menu" and not fading and self.emu.read_dialogue() is None:
+            # Once in party_menu, its own message text ("Choose a
+            # POKéMON", faint notices) doesn't block dpad input — and
+            # pressing A here would open the SHIFT submenu prematurely.
+            # Just wait for the fade to finish.
+            if mode == "party_menu" and not fading:
                 return True
+            if mode != "party_menu":
+                self._clear_intro_slide_flag()
             if self.emu.read_dialogue():
+                # Advance waiting texts (faint text, tutorial boxes).
+                # No blind A-mashing here: presses during animations can
+                # skip sprite anims and strand their state machines.
                 self.emu.press(["A"], hold_frames=5, settle_frames=12)
                 frames += 17
             else:
@@ -419,17 +486,23 @@ class DuelArena:
                 frames += 10
         return False
 
-    def _party_display_index(self, party_slot: int) -> int:
-        """Map a regular party slot to its index in the in-battle party
-        menu order (gBattlePartyCurrentOrder, nibble-packed; the order
-        changes as Pokemon switch)."""
-        order = self.emu.read_bytes(G_BATTLE_PARTY_ORDER, 3)
-        for battle_idx in range(6):
-            byte = order[battle_idx // 2]
-            nibble = (byte >> 4) if battle_idx % 2 == 0 else (byte & 0xF)
-            if nibble == party_slot:
-                return battle_idx
-        raise ValueError(f"party slot {party_slot} not in battle party order")
+    def _party_display_index(self, party_slot: int, forced: bool = False) -> int:
+        """Map a current party array position to its party-menu cursor index.
+
+        The menu lists mons in party array order. Voluntary menu: the
+        active panel is an entry, so cursor index == array position.
+        Forced send-out menu: the fainted active isn't selectable, so
+        the cursor indexes bench entries only (array-order rank among
+        bench positions) — verified empirically."""
+        if not (0 <= party_slot < self.team_size["A"]):
+            raise ValueError(f"party slot {party_slot} out of range")
+        if forced:
+            active = self._active_slot("A")
+            bench_positions = [p for p in range(self.team_size["A"]) if p != active]
+            if party_slot not in bench_positions:
+                raise ValueError(f"party slot {party_slot} not in forced bench positions")
+            return bench_positions.index(party_slot)
+        return party_slot
 
     def _scroll_party(self, target_slot: int):
         target = self._party_display_index(target_slot)
@@ -487,7 +560,7 @@ class DuelArena:
                 self.emu.press(["B"], hold_frames=6, settle_frames=30)
         return self._wait_party_menu_ready()
 
-    def _select_party_slot(self, slot: int, allow_b_cancel: bool = True) -> bool:
+    def _select_party_slot(self, slot: int, allow_b_cancel: bool = True, forced: bool = False) -> bool:
         """Select party `slot` in the battle party menu, verified by outcome.
 
         The display-index mapping (gBattlePartyCurrentOrder) is usually
@@ -497,11 +570,12 @@ class DuelArena:
         gBattlerPartyIndexes confirms the target slot is active.
         Returns True iff the target slot ended up active."""
         start_slot = self._active_slot("A")
-        base = self._party_display_index(slot)
+        base = self._party_display_index(slot, forced=forced)
+        max_disp = self.team_size["A"] - 1 if forced else self.team_size["A"]
         candidates = []
         for delta in (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5):
             d = base + delta
-            if 0 <= d < self.team_size["A"] and d not in candidates:
+            if 0 <= d < max_disp and d not in candidates:
                 candidates.append(d)
         for disp in candidates:
             if self._active_slot("A") == slot:
@@ -543,6 +617,9 @@ class DuelArena:
     def _scroll_party_display(self, target_display: int):
         """Closed-loop scroll on the live cursor byte (gPartyMenu+9),
         re-pressing on stalls (presses eaten during fade/text)."""
+        if self._submenu_open():
+            # Back out to the mon list first (B in submenu = CANCEL).
+            self.emu.press(["B"], hold_frames=5, settle_frames=25)
         stall = 0
         last = None
         for _ in range(60):
@@ -856,10 +933,15 @@ class DuelArena:
         last_text = None
         idle = 0
         frames = 0
+        a_faint_pending = False
         while frames < 9000:
             self.emu.run_frames(10)
             frames += 10
-            # faint check (freeze before engine auto-sends replacement)
+            # faint check. Seat B (NPC) auto-sends its replacement during
+            # the faint sequence, so freeze immediately (before the send).
+            # Seat A (player) gets a party menu and waits for input, so let
+            # the faint text/animation play out until that menu is open,
+            # then freeze — freezing mid-text stalls text advance.
             for side in ("A", "B"):
                 act = self._active(side)
                 if act["hp"] == 0:
@@ -871,6 +953,9 @@ class DuelArena:
                     if key in self._faint_handled:
                         continue  # replacement already applied; engine is sending it out
                     if self._alive_bench_slots(side):
+                        if side == "A" and self.emu.game_mode()[0] != "party_menu":
+                            a_faint_pending = True
+                            continue  # let faint sequence reach the party menu
                         self._faint_handled.add(key)
                         self.phase = "replacement"
                         self.replacement_for = side
@@ -901,10 +986,38 @@ class DuelArena:
                 frames += 10
             else:
                 idle += 10
+                if a_faint_pending:
+                    # Faint anim in progress: do NOT mash A (skipping the
+                    # switch-in/faint anims can strand sprite tasks).
+                    # SpriteCB_FaintSlideAnim increments sprite.y2 until
+                    # y+y2 > 160, which FreeMonSpriteAfterFaintAnim waits
+                    # for — but the sprite task can be dead (inactive
+                    # slot, y2 frozen at 0), soft-locking the battle.
+                    # Force y2 past the threshold so the state completes;
+                    # the faint text/menu that follow are handled normally.
+                    self._clear_intro_slide_flag()
+                    sid = self.emu.read_bytes(0x02023D44, 1)[0]
+                    if sid < 64:
+                        self.emu.write_u16(0x0202063C + sid * 0x44 + 0x26, 120)
+                    continue
                 if self._expected_used_remaining <= 0 and idle >= 60:
                     break
                 if idle >= 300:
                     break  # flinch/para/sleep: expected move never announced
+        if a_faint_pending and not self.over:
+            # Loop expired while A's faint was still playing toward the
+            # party menu: freeze late instead of falling through as a
+            # normal turn (which soft-locks the fainted active).
+            self._restore_enemy_moveset()
+            act = self._active("A")
+            slot = self._active_slot("A")
+            self._faint_handled.add(("A", slot, act["species_id"]))
+            self.phase = "replacement"
+            self.replacement_for = "A"
+            self.last_transcript = transcript
+            _dbg(f"faint: seat A needs replacement (late freeze after {frames} frames)")
+            return {"needs_replacement": "A", "transcript": transcript,
+                    "turn": self.turn, "over": False}
         self._restore_enemy_moveset()
         self.turn += 1
         self.last_transcript = transcript
@@ -945,7 +1058,7 @@ class DuelArena:
             # Engine opens the forced-send-out party menu after the faint
             # sequence; wait for it, then select with outcome verification.
             self._wait_party_menu_ready(max_frames=3600)
-            ok = self._select_party_slot(slot, allow_b_cancel=False)
+            ok = self._select_party_slot(slot, allow_b_cancel=False, forced=True)
             _dbg(f"A replacement select slot {slot}: ok={ok}, active now {self._active_slot('A')}")
             if self._active(side)["hp"] == 0 and self._active_slot(side) != slot:
                 # Selection didn't land and the active is still fainted:

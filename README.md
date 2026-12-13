@@ -157,6 +157,26 @@ Demo (greedy-effectiveness policy vs random, no LLM needed):
 FIRERED_ROM=/path/to/FireRed.gba uv run python scripts/duel_demo.py
 ```
 
+### Battle bot (watch AI-vs-AI Lv100 battles)
+
+`firered-battle-bot` drafts two Level 100 teams itself — species,
+natures and movesets are chosen by the draft algorithm (STAB/coverage
+scoring, setup/status utility slots) — then fights them with heuristic
+AI policies (`strategic`, `aggressive`, `chaos`) that pick moves,
+switches, items and replacements turn by turn. By default a live
+window shows the battle on your desktop:
+
+```bash
+FIRERED_ROM=/path/to/FireRed.gba uv run firered-battle-bot --watch --seed 42
+FIRERED_ROM=/path/to/FireRed.gba uv run firered-battle-bot --no-watch --seed 7 --ai-a chaos --ai-b strategic
+```
+
+Options: `--level` (100), `--team-size` (6), `--seed`, `--ai-a/--ai-b`
+(`strategic|aggressive|chaos`), `--template` (default `duel-pret`),
+`--max-steps`. External agents can get the same drafts over MCP with
+`duel_draft_teams(seed, level, team_size)` and then drive the duel
+themselves with `duel_start`/`duel_act`.
+
 Limits: items are healing/status/revive only (no Poké Balls/X-items in
 duels); seat B's *voluntary* switches are injected without an engine
 send-out animation, so its sprite lags the species change until the
@@ -166,8 +186,9 @@ only). Forfeit ends the duel by fiat rather than via the RUN menu.
 ## Caveats / not yet
 
 - Dialogue *text* is decoded from RAM (field `gStringVar4` / battle
-  `gDisplayedStringBattle`, gated on the active text printer), but menu
-  cursors (YES/NO prompts, battle command/move selection) are not yet
+  `gDisplayedStringBattle`, gated on the active text printer). Battle
+  menu cursors (action/move/party) are read from RAM by the arena and
+  driven closed-loop, but general field menus for free play are not yet
   decoded — the agent picks by pressing directions/A and watching state
   diffs. `advance_dialogue` selects YES-by-default like a human mashing A.
 - Addresses target US FireRed (BPRE). ROM hacks that keep the vanilla

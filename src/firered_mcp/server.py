@@ -247,6 +247,18 @@ def reset() -> dict:
 
 
 @mcp.tool()
+def duel_draft_teams(seed: int = 0, level: int = 100, team_size: int = 6) -> dict:
+    """Let the bot draft two Level 100 teams (species, natures, movesets).
+
+    Returns {"team_a": [...], "team_b": [...]} in duel_start spec format,
+    so an external AI can take a drafted team and fight with duel_act —
+    or just pass the result straight to duel_start."""
+    from .battle_bot import generate_teams
+    team_a, team_b = generate_teams(seed, level, team_size)
+    return {"seed": seed, "level": level, "team_a": team_a, "team_b": team_b}
+
+
+@mcp.tool()
 def duel_start(team_a: list[dict], team_b: list[dict], template_state: str = "duel-template",
                items_a: dict | None = None, items_b: dict | None = None) -> dict:
     """Start a mediated AI-vs-AI lead duel (1 mon per side) in the emulator.
@@ -254,8 +266,10 @@ def duel_start(team_a: list[dict], team_b: list[dict], template_state: str = "du
     team_a/team_b: [{"species": "Charmander", "level": 10,
                       "moves": ["Scratch", "Ember"], "nature": "Adamant"}]
     (species/moves by name or id; nature optional). Requires a battle
-    template savestate `<template_state>` in runtime/states (captured at
-    a battle intro — see README). Returns seat A's fog-of-war state.
+    template savestate `<template_state>` in runtime/states (pre-battle
+    capture preferred for correct sprites — see README). Use
+    duel_draft_teams for AI-drafted Level 100 teams. Returns seat A's
+    fog-of-war state.
     Seats are honor-system: duel_act(seat=...) trusts the caller."""
     global _arena
     with _lock:

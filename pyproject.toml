@@ -17,6 +17,7 @@ dependencies = [
 
 [project.scripts]
 firered-mcp = "firered_mcp.server:main"
+firered-battle-bot = "firered_mcp.battle_bot:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/firered_mcp"]

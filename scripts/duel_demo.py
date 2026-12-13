@@ -97,44 +97,8 @@ def random_policy(rng: random.Random):
 
 
 def make_viewer(emu):
-    """Live tkinter window showing the framebuffer (RGBX -> PPM, no PIL)."""
-    import time
-    import tkinter as tk
-
-    root = tk.Tk()
-    root.title("firered-mcp duel (live)")
-    label = tk.Label(root)
-    label.pack()
-    state = {"next": 0.0, "closed": False}
-
-    def tick():
-        now = time.time()
-        if state["closed"] or now < state["next"]:
-            return
-        state["next"] = now + 0.05
-        try:
-            w, h, raw = emu.video_rgba_bytes()
-            rgb = bytearray(w * h * 3)
-            rgb[0::3] = raw[0::4]
-            rgb[1::3] = raw[1::4]
-            rgb[2::3] = raw[2::4]
-            ppm = f"P6\n{w} {h}\n255\n".encode() + bytes(rgb)
-            img = tk.PhotoImage(data=ppm, format="PPM").zoom(2, 2)
-            label.configure(image=img)
-            label.image = img
-            root.update()
-        except Exception:
-            state["closed"] = True
-
-    def on_close():
-        state["closed"] = True
-        try:
-            root.destroy()
-        except Exception:
-            pass
-
-    root.protocol("WM_DELETE_WINDOW", on_close)
-    return tick
+    from firered_mcp.viewer import make_viewer as _make_viewer
+    return _make_viewer(emu)
 
 
 def main() -> int:
